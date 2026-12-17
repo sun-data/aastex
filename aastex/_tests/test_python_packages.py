@@ -1,7 +1,11 @@
+import io
+import json
 import pathlib
 import shutil
 import subprocess
 import zipfile
+import email.message
+import urllib.error
 import importlib.metadata
 
 import pytest
@@ -299,6 +303,84 @@ def test_bibtex_archived_twice(monkeypatch: pytest.MonkeyPatch) -> None:
     result = aastex.PythonPackage("x", version="1.0.0", doi="10.5281/zenodo.1").bibtex()
 
     assert "    doi = {10.5281/zenodo.3}," in result
+
+
+def _http_error(code: int, retry_after: None | str = None) -> urllib.error.HTTPError:
+    """A refusal from Zenodo, which asks for a wait if `retry_after` is given."""
+    headers = email.message.Message()
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    return urllib.error.HTTPError("https://zenodo.org/api/x", code, "", headers, None)
+
+
+def _stand_in_for_zenodo(
+    monkeypatch: pytest.MonkeyPatch,
+    outcomes: list[Exception | dict],
+) -> list[float]:
+    """
+    Stand in for Zenodo, which raises or answers with each of `outcomes` in
+    turn, and for waiting, and return the list the waits are recorded in.
+    """
+    waits = []
+
+    def urlopen(url: str, timeout: float) -> io.BytesIO:
+        """Raise the next outcome if it is an error, or else answer with it."""
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return io.BytesIO(json.dumps(outcome).encode())
+
+    monkeypatch.setattr(aastex._python_packages.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(aastex._python_packages.time, "sleep", waits.append)
+    return waits
+
+
+@pytest.mark.parametrize(
+    argnames="errors,waits",
+    argvalues=[
+        ([], []),
+        ([_http_error(429, "7")], [7]),
+        ([_http_error(429, "120")], [60]),
+        ([_http_error(429, "Wed, 21 Oct 2015 07:28:00 GMT")], [0]),
+        ([_http_error(429, "soon")], [1]),
+        (
+            [_http_error(503), TimeoutError(), urllib.error.URLError("refused")],
+            [1, 2, 4],
+        ),
+    ],
+)
+def test_zenodo_retried(
+    monkeypatch: pytest.MonkeyPatch,
+    errors: list[Exception],
+    waits: list[float],
+) -> None:
+    """
+    A query which Zenodo refuses for a while, or which times out, is tried
+    again after the wait Zenodo asks for, or else after a wait which doubles,
+    until Zenodo answers.
+    """
+    record = dict(doi="10.5281/zenodo.2")
+    recorded = _stand_in_for_zenodo(monkeypatch, errors + [record])
+    assert aastex._python_packages._zenodo("records/1") == record
+    assert recorded == waits
+
+
+def test_zenodo_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A query for something which is not on Zenodo is not tried again."""
+    recorded = _stand_in_for_zenodo(monkeypatch, [_http_error(404)])
+    with pytest.raises(urllib.error.HTTPError, match="404"):
+        aastex._python_packages._zenodo("records/1")
+    assert recorded == []
+
+
+def test_zenodo_gives_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A query which Zenodo keeps refusing raises its last refusal."""
+    attempts = aastex._python_packages._zenodo_attempts
+    errors = [_http_error(429) for _ in range(attempts)]
+    recorded = _stand_in_for_zenodo(monkeypatch, errors)
+    with pytest.raises(urllib.error.HTTPError, match="429"):
+        aastex._python_packages._zenodo("records/1")
+    assert recorded == [1, 2, 4, 8, 16]
 
 
 def test_dumps_escaped() -> None:
