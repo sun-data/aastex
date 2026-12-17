@@ -6,6 +6,7 @@ import subprocess
 import zipfile
 import email.message
 import urllib.error
+import urllib.request
 import importlib.metadata
 
 import pytest
@@ -316,15 +317,19 @@ def _http_error(code: int, retry_after: None | str = None) -> urllib.error.HTTPE
 def _stand_in_for_zenodo(
     monkeypatch: pytest.MonkeyPatch,
     outcomes: list[Exception | dict],
+    requests: None | list[urllib.request.Request] = None,
 ) -> list[float]:
     """
     Stand in for Zenodo, which raises or answers with each of `outcomes` in
     turn, and for waiting, and return the list the waits are recorded in.
+    The requests are recorded in `requests`, if it is given.
     """
     waits = []
 
-    def urlopen(url: str, timeout: float) -> io.BytesIO:
+    def urlopen(request: urllib.request.Request, timeout: float) -> io.BytesIO:
         """Raise the next outcome if it is an error, or else answer with it."""
+        if requests is not None:
+            requests.append(request)
         outcome = outcomes.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
@@ -363,6 +368,24 @@ def test_zenodo_retried(
     recorded = _stand_in_for_zenodo(monkeypatch, errors + [record])
     assert aastex._python_packages._zenodo("records/1") == record
     assert recorded == waits
+
+
+def test_zenodo_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    A query names this package as its ``User-Agent``, since Zenodo refuses
+    the default of Python 3.12.
+    """
+    requests = []
+    record = dict(doi="10.5281/zenodo.2")
+    _stand_in_for_zenodo(monkeypatch, [record], requests)
+    aastex._python_packages._zenodo("records/1", q="x")
+    version = importlib.metadata.version("aastex")
+    assert [(r.full_url, r.get_header("User-agent")) for r in requests] == [
+        (
+            "https://zenodo.org/api/records/1?q=x",
+            f"aastex/{version} (+https://github.com/sun-data/aastex)",
+        ),
+    ]
 
 
 def test_zenodo_not_found(monkeypatch: pytest.MonkeyPatch) -> None:

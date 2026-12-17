@@ -67,15 +67,28 @@ def _retry_after(error: urllib.error.HTTPError) -> None | float:
     return max((date - now).total_seconds(), 0)
 
 
+def _user_agent() -> str:
+    """
+    The ``User-Agent`` header of a query to Zenodo, which names this package
+    and its version.
+
+    Zenodo refuses every query which carries the default ``User-Agent`` of
+    :mod:`urllib` on Python 3.12, ``Python-urllib/3.12``, with
+    ``429 Too Many Requests``, so this package names itself instead.
+    """
+    version = importlib.metadata.version("aastex")
+    return f"aastex/{version} (+https://github.com/sun-data/aastex)"
+
+
 def _zenodo(path: str, **params: str) -> dict:
     """
     Query the REST API of Zenodo.
 
+    The query names this package as its ``User-Agent``, see
+    :func:`_user_agent`.
     Zenodo refuses a query with ``429 Too Many Requests`` when it is asked
-    too often, which can happen on the shared addresses of continuous
-    integration services even when one client asks only a few times,
-    and it occasionally times out, drops the connection, or fails with a
-    server error.
+    too often, and it occasionally times out, drops the connection, or fails
+    with a server error.
     Each of these is tried again, up to ``_zenodo_attempts`` times
     in all, after the wait Zenodo asks for, or else after a wait which
     doubles from one second, either at most ``_zenodo_wait_longest``.
@@ -91,10 +104,11 @@ def _zenodo(path: str, **params: str) -> dict:
     url = f"https://zenodo.org/api/{path}"
     if params:
         url = f"{url}?{urllib.parse.urlencode(params)}"
+    request = urllib.request.Request(url, headers={"User-Agent": _user_agent()})
     for attempt in range(_zenodo_attempts):
         wait = None
         try:
-            with urllib.request.urlopen(url, timeout=60) as response:
+            with urllib.request.urlopen(request, timeout=60) as response:
                 return json.load(response)
         except urllib.error.HTTPError as error:
             is_transient = error.code == 429 or error.code >= 500
