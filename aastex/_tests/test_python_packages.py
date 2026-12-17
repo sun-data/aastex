@@ -396,13 +396,23 @@ def test_zenodo_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     assert recorded == []
 
 
-def test_zenodo_gives_up(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A query which Zenodo keeps refusing raises its last refusal."""
+@pytest.mark.parametrize(
+    argnames="error",
+    argvalues=[_http_error(429), TimeoutError()],
+)
+def test_zenodo_gives_up(
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+) -> None:
+    """
+    A query which Zenodo keeps refusing, or which keeps timing out, raises
+    its last failure.
+    """
     attempts = aastex._python_packages._zenodo_attempts
-    errors = [_http_error(429) for _ in range(attempts)]
-    recorded = _stand_in_for_zenodo(monkeypatch, errors)
-    with pytest.raises(urllib.error.HTTPError, match="429"):
+    recorded = _stand_in_for_zenodo(monkeypatch, [error] * attempts)
+    with pytest.raises(type(error)) as info:
         aastex._python_packages._zenodo("records/1")
+    assert info.value is error
     assert recorded == [1, 2, 4, 8, 16]
 
 
