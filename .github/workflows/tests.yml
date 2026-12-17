@@ -35,10 +35,13 @@ jobs:
         # The index the image ships with goes stale, and asking for a package
         # whose recorded version the mirror has already replaced fails the job
         # with a 404, so refresh it first.
+        # `poppler-utils` provides `pdftotext`, which reads back the text of a
+        # compiled document. apt only suggests it alongside LaTeX, so it is not
+        # always installed unless it is named.
         run: >-
           sudo apt-get update -o DPkg::Lock::Timeout=300 &&
           sudo apt-get install -y -o DPkg::Lock::Timeout=300
-          texlive-publishers texlive-science cm-super latexmk
+          texlive-publishers texlive-science cm-super latexmk poppler-utils
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
