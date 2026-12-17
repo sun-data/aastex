@@ -1,8 +1,11 @@
 import re
 import json
+import time
 import datetime
 import dataclasses
+import email.utils
 import importlib.metadata
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -31,9 +34,65 @@ def _is_release(version: str) -> bool:
     return re.fullmatch(r"\d+(\.\d+)*", version) is not None
 
 
+_zenodo_attempts = 6
+"""How many times a query to Zenodo is made before its failure is raised."""
+
+_zenodo_wait_longest = 60
+"""The longest wait between two attempts at a query to Zenodo, in seconds."""
+
+
+def _retry_after(error: urllib.error.HTTPError) -> None | float:
+    """
+    How long a server asked to be left alone before it is asked again, in
+    seconds, or :obj:`None` if it did not say.
+
+    The ``Retry-After`` header is either a number of seconds or a date.
+
+    Parameters
+    ----------
+    error
+        The response which refused the request.
+    """
+    value = error.headers.get("Retry-After") if error.headers else None
+    if value is None:
+        return None
+    value = value.strip()
+    if value.isdigit():
+        return float(value)
+    try:
+        date = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return max((date - now).total_seconds(), 0)
+
+
+def _user_agent() -> str:
+    """
+    The ``User-Agent`` header of a query to Zenodo, which names this package
+    and its version.
+
+    Zenodo refuses every query which carries the default ``User-Agent`` of
+    :mod:`urllib` on Python 3.12, ``Python-urllib/3.12``, with
+    ``429 Too Many Requests``, so this package names itself instead.
+    """
+    version = importlib.metadata.version("aastex")
+    return f"aastex/{version} (+https://github.com/sun-data/aastex)"
+
+
 def _zenodo(path: str, **params: str) -> dict:
     """
     Query the REST API of Zenodo.
+
+    The query names this package as its ``User-Agent``, see
+    :func:`_user_agent`.
+    Zenodo refuses a query with ``429 Too Many Requests`` when it is asked
+    too often, and it occasionally times out, drops the connection, or fails
+    with a server error.
+    Each of these is tried again, up to ``_zenodo_attempts`` times
+    in all, after the wait Zenodo asks for, or else after a wait which
+    doubles from one second, either at most ``_zenodo_wait_longest``.
+    Any other error, such as ``404 Not Found``, is raised at once.
 
     Parameters
     ----------
@@ -45,8 +104,23 @@ def _zenodo(path: str, **params: str) -> dict:
     url = f"https://zenodo.org/api/{path}"
     if params:
         url = f"{url}?{urllib.parse.urlencode(params)}"
-    with urllib.request.urlopen(url, timeout=60) as response:
-        return json.load(response)
+    request = urllib.request.Request(url, headers={"User-Agent": _user_agent()})
+    for attempt in range(_zenodo_attempts):
+        wait = None
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            is_transient = error.code == 429 or error.code >= 500
+            if not is_transient or attempt == _zenodo_attempts - 1:
+                raise
+            wait = _retry_after(error)
+        except OSError:
+            if attempt == _zenodo_attempts - 1:
+                raise
+        if wait is None:
+            wait = 2**attempt
+        time.sleep(min(wait, _zenodo_wait_longest))
 
 
 def _author(name: str) -> str:
